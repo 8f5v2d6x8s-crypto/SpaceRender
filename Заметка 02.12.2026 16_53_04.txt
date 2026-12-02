@@ -1,0 +1,1454 @@
+name: Build IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Create project and source files
+        run: |
+          mkdir -p SpaceRender
+          cat > project.yml <<'PROJ'
+          name: SpaceRender
+          options:
+            bundleIdPrefix: com.spacerender
+            deploymentTarget:
+              iOS: "15.0"
+          targets:
+            SpaceRender:
+              type: application
+              platform: iOS
+              sources:
+                - SpaceRender
+              info:
+                path: Config/Info.plist
+                properties:
+                  CFBundleDisplayName: Space Render
+                  UILaunchScreen: {}
+                  UIRequiresFullScreen: true
+                  UISupportedInterfaceOrientations:
+                    - UIInterfaceOrientationPortrait
+                    - UIInterfaceOrientationLandscapeLeft
+                    - UIInterfaceOrientationLandscapeRight
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.spacerender.app
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  CODE_SIGNING_ALLOWED: "NO"
+                  CODE_SIGNING_REQUIRED: "NO"
+                  CODE_SIGN_IDENTITY: ""
+          PROJ
+          cat > SpaceRender/SpaceRender.swift <<'SWIFTSRC'
+          import SwiftUI
+          import SceneKit
+          import UIKit
+          import simd
+
+          // MARK: ===== Common =====
+
+          typealias V3 = SIMD3<Double>
+
+          // Детерминированный генератор случайных чисел: галактика всегда выглядит одинаково
+          struct SplitMix64: RandomNumberGenerator {
+              var state: UInt64
+              init(seed: UInt64) { state = seed }
+
+              mutating func next() -> UInt64 {
+                  state = state &+ 0x9E3779B97F4A7C15
+                  var z = state
+                  z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+                  z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+                  return z ^ (z >> 31)
+              }
+
+              mutating func uniform() -> Float {
+                  return Float(next() >> 40) / 16777216.0
+              }
+
+              mutating func gauss() -> Float {
+                  let u1 = max(uniform(), 1e-7)
+                  let u2 = uniform()
+                  return sqrtf(-2.0 * logf(u1)) * cosf(2.0 * Float.pi * u2)
+              }
+          }
+
+          // Шум для процедурных текстур
+          enum Noise {
+              static func hash(_ x: Int, _ y: Int, _ z: Int) -> Double {
+                  var h: UInt64 = UInt64(truncatingIfNeeded: x) &* 374761393
+                  h = h &+ (UInt64(truncatingIfNeeded: y) &* 668265263)
+                  h = h &+ (UInt64(truncatingIfNeeded: z) &* 2147483647)
+                  h = (h ^ (h >> 13)) &* 1274126177
+                  h = (h ^ (h >> 16)) &* 2246822519
+                  h = h ^ (h >> 15)
+                  return Double(h & 0xFFFFFF) / 16777215.0
+              }
+
+              static func value(_ x: Double, _ y: Double, _ z: Double) -> Double {
+                  let xi = Int(floor(x)), yi = Int(floor(y)), zi = Int(floor(z))
+                  let xf = x - Double(xi), yf = y - Double(yi), zf = z - Double(zi)
+                  let u = xf * xf * (3 - 2 * xf)
+                  let v = yf * yf * (3 - 2 * yf)
+                  let w = zf * zf * (3 - 2 * zf)
+                  let c000 = hash(xi, yi, zi), c100 = hash(xi + 1, yi, zi)
+                  let c010 = hash(xi, yi + 1, zi), c110 = hash(xi + 1, yi + 1, zi)
+                  let c001 = hash(xi, yi, zi + 1), c101 = hash(xi + 1, yi, zi + 1)
+                  let c011 = hash(xi, yi + 1, zi + 1), c111 = hash(xi + 1, yi + 1, zi + 1)
+                  let x00 = c000 * (1 - u) + c100 * u
+                  let x10 = c010 * (1 - u) + c110 * u
+                  let x01 = c001 * (1 - u) + c101 * u
+                  let x11 = c011 * (1 - u) + c111 * u
+                  let y0 = x00 * (1 - v) + x10 * v
+                  let y1 = x01 * (1 - v) + x11 * v
+                  return y0 * (1 - w) + y1 * w
+              }
+
+              static func fbm(_ x: Double, _ y: Double, _ z: Double, _ octaves: Int) -> Double {
+                  var amp = 0.5
+                  var freq = 1.0
+                  var sum = 0.0
+                  for _ in 0..<octaves {
+                      sum += amp * value(x * freq, y * freq, z * freq)
+                      freq *= 2
+                      amp *= 0.5
+                  }
+                  return sum
+              }
+          }
+
+          // Облако точек (звёзды)
+          enum PointCloud {
+              static func node(positions: [SIMD3<Float>], colors: [SIMD4<Float>],
+                               pointSize: CGFloat, minRadius: CGFloat, maxRadius: CGFloat) -> SCNNode {
+                  let count = positions.count
+                  let vData = positions.withUnsafeBufferPointer { Data(buffer: $0) }
+                  let cData = colors.withUnsafeBufferPointer { Data(buffer: $0) }
+                  let vSrc = SCNGeometrySource(data: vData, semantic: .vertex, vectorCount: count,
+                                               usesFloatComponents: true, componentsPerVector: 3,
+                                               bytesPerComponent: MemoryLayout<Float>.size, dataOffset: 0,
+                                               dataStride: MemoryLayout<SIMD3<Float>>.stride)
+                  let cSrc = SCNGeometrySource(data: cData, semantic: .color, vectorCount: count,
+                                               usesFloatComponents: true, componentsPerVector: 4,
+                                               bytesPerComponent: MemoryLayout<Float>.size, dataOffset: 0,
+                                               dataStride: MemoryLayout<SIMD4<Float>>.stride)
+                  var indices = [UInt32]()
+                  indices.reserveCapacity(count)
+                  for i in 0..<count { indices.append(UInt32(i)) }
+                  let iData = indices.withUnsafeBufferPointer { Data(buffer: $0) }
+                  let element = SCNGeometryElement(data: iData, primitiveType: .point, primitiveCount: count,
+                                                   bytesPerIndex: MemoryLayout<UInt32>.size)
+                  element.pointSize = pointSize
+                  element.minimumPointScreenSpaceRadius = minRadius
+                  element.maximumPointScreenSpaceRadius = maxRadius
+                  let geo = SCNGeometry(sources: [vSrc, cSrc], elements: [element])
+                  let mat = SCNMaterial()
+                  mat.lightingModel = .constant
+                  mat.diffuse.contents = UIColor.white
+                  mat.blendMode = .add
+                  mat.writesToDepthBuffer = false
+                  mat.readsFromDepthBuffer = false
+                  mat.isDoubleSided = true
+                  geo.materials = [mat]
+                  return SCNNode(geometry: geo)
+              }
+          }
+
+          // Спрайты: кольцо-метка и свечение
+          enum Sprites {
+              static func ring(color: UIColor) -> UIImage {
+                  let size: CGFloat = 64
+                  let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size))
+                  return renderer.image { ctx in
+                      let c = ctx.cgContext
+                      c.setStrokeColor(color.cgColor)
+                      c.setLineWidth(3)
+                      c.strokeEllipse(in: CGRect(x: 6, y: 6, width: size - 12, height: size - 12))
+                  }
+              }
+
+              static func glow(r: CGFloat, g: CGFloat, b: CGFloat) -> UIImage {
+                  let size: CGFloat = 256
+                  let format = UIGraphicsImageRendererFormat()
+                  format.opaque = true
+                  format.scale = 1
+                  let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size), format: format)
+                  return renderer.image { ctx in
+                      let c = ctx.cgContext
+                      c.setFillColor(UIColor.black.cgColor)
+                      c.fill(CGRect(x: 0, y: 0, width: size, height: size))
+                      let colors = [
+                          UIColor(red: r, green: g, blue: b, alpha: 1).cgColor,
+                          UIColor(red: r * 0.35, green: g * 0.35, blue: b * 0.35, alpha: 1).cgColor,
+                          UIColor(red: 0, green: 0, blue: 0, alpha: 1).cgColor
+                      ] as CFArray
+                      let locations: [CGFloat] = [0, 0.18, 1]
+                      if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: locations) {
+                          let mid = CGPoint(x: size / 2, y: size / 2)
+                          c.drawRadialGradient(gradient, startCenter: mid, startRadius: 0,
+                                               endCenter: mid, endRadius: size / 2, options: [])
+                      }
+                  }
+              }
+
+              static func markerNode(color: UIColor) -> SCNNode {
+                  let plane = SCNPlane(width: 1, height: 1)
+                  let m = SCNMaterial()
+                  m.lightingModel = .constant
+                  m.diffuse.contents = ring(color: color)
+                  m.isDoubleSided = true
+                  m.readsFromDepthBuffer = false
+                  m.writesToDepthBuffer = false
+                  plane.materials = [m]
+                  let node = SCNNode(geometry: plane)
+                  node.constraints = [SCNBillboardConstraint()]
+                  node.renderingOrder = 100
+                  return node
+              }
+
+              static func glowNode(r: CGFloat, g: CGFloat, b: CGFloat) -> SCNNode {
+                  let plane = SCNPlane(width: 1, height: 1)
+                  let m = SCNMaterial()
+                  m.lightingModel = .constant
+                  m.diffuse.contents = glow(r: r, g: g, b: b)
+                  m.blendMode = .add
+                  m.isDoubleSided = true
+                  m.writesToDepthBuffer = false
+                  plane.materials = [m]
+                  let node = SCNNode(geometry: plane)
+                  node.constraints = [SCNBillboardConstraint()]
+                  node.renderingOrder = 50
+                  return node
+              }
+          }
+
+          // MARK: ===== Galaxy =====
+
+          // Единицы в сцене галактики: 1 = 1000 световых лет
+          enum GalaxyConfig {
+              static let radius: Float = 50                    // диаметр Млечного Пути ~100 000 св. лет
+              static let sunDistance: Float = 26.7             // Солнце в ~26 700 св. годах от центра
+              static let barAngle: Float = 30 * Float.pi / 180 // перемычка под углом ~30° к линии Солнце—центр
+              static let pitchTan: Float = tanf(17 * Float.pi / 180)
+              static let armStart: Float = 10                  // рукава начинаются у концов перемычки
+          }
+
+          final class GalaxyScene {
+              let scene = SCNScene()
+              let world = SCNNode()
+              let cameraNode = SCNNode()
+              let centerAnchor = SCNNode()
+              let sunAnchor = SCNNode()
+              let sunMarker: SCNNode
+
+              init() {
+                  sunMarker = Sprites.markerNode(color: UIColor(red: 1.0, green: 0.85, blue: 0.3, alpha: 1))
+                  scene.background.contents = UIColor.black
+                  scene.rootNode.addChildNode(world)
+
+                  let cam = SCNCamera()
+                  cam.fieldOfView = 55
+                  cam.zNear = 0.1
+                  cam.zFar = 5000
+                  cameraNode.camera = cam
+                  scene.rootNode.addChildNode(cameraNode)
+
+                  world.addChildNode(GalaxyScene.makeHaze())
+                  world.addChildNode(GalaxyScene.makeStars(count: 170000))
+
+                  sunAnchor.position = SCNVector3(GalaxyConfig.sunDistance, 0, 0)
+                  sunAnchor.addChildNode(sunMarker)
+                  world.addChildNode(sunAnchor)
+                  world.addChildNode(centerAnchor)
+              }
+
+              private static func smooth(_ a: Float, _ b: Float, _ x: Float) -> Float {
+                  let t = min(1, max(0, (x - a) / (b - a)))
+                  return t * t * (3 - 2 * t)
+              }
+
+              // Звёзды: балдж, перемычка, 4 спиральных рукава, диск
+              static func makeStars(count: Int) -> SCNNode {
+                  var rng = SplitMix64(seed: 28112026)
+                  var pos = [SIMD3<Float>]()
+                  var col = [SIMD4<Float>]()
+                  pos.reserveCapacity(count)
+                  col.reserveCapacity(count)
+
+                  let bar = GalaxyConfig.barAngle
+                  let tanP = GalaxyConfig.pitchTan
+                  let rIn = GalaxyConfig.armStart
+                  let rOut: Float = 48
+                  let cb = cosf(bar)
+                  let sb = sinf(bar)
+                  let armSpan: Float = 1 - expf(-(rOut - rIn) / 14)
+                  let diskSpan: Float = 1 - expf(-rOut / 18)
+
+                  for _ in 0..<count {
+                      let t = rng.uniform()
+                      var p = SIMD3<Float>(0, 0, 0)
+                      var c = SIMD3<Float>(1, 1, 1)
+                      var b: Float = 1
+
+                      if t < 0.12 {
+                          // балдж (жёлтое ядро)
+                          p = SIMD3<Float>(rng.gauss() * 3.6, rng.gauss() * 2.6, rng.gauss() * 3.6)
+                          c = SIMD3<Float>(1.0, 0.80 + 0.10 * rng.uniform(), 0.50 + 0.15 * rng.uniform())
+                          b = 0.35 + 0.5 * rng.uniform()
+                      } else if t < 0.20 {
+                          // перемычка
+                          let bx = rng.gauss() * 5.0
+                          let bz = rng.gauss() * 1.6
+                          p = SIMD3<Float>(bx * cb - bz * sb, rng.gauss() * 0.9, bx * sb + bz * cb)
+                          c = SIMD3<Float>(1.0, 0.78 + 0.10 * rng.uniform(), 0.45 + 0.15 * rng.uniform())
+                          b = 0.30 + 0.40 * rng.uniform()
+                      } else if t < 0.62 {
+                          // спиральные рукава (логарифмическая спираль)
+                          let pick = rng.uniform()
+                          var k = 3
+                          if pick < 0.32 { k = 0 } else if pick < 0.64 { k = 2 } else if pick < 0.82 { k = 1 }
+                          let u = rng.uniform()
+                          let r = rIn - 14 * logf(1 - u * armSpan)
+                          let base = bar + Float(k) * (Float.pi / 2)
+                          let spiral = logf(r / rIn) / tanP
+                          let scatter = rng.gauss() * (2.6 + 0.07 * r) / r
+                          let th = base + spiral + scatter
+                          p = SIMD3<Float>(r * cosf(th), rng.gauss() * (0.25 + 0.012 * r), r * sinf(th))
+                          if rng.uniform() < 0.035 {
+                              // розовые области звездообразования
+                              c = SIMD3<Float>(1.0, 0.45, 0.60)
+                              b = 0.9
+                          } else {
+                              c = SIMD3<Float>(0.60 + 0.10 * rng.uniform(), 0.73 + 0.10 * rng.uniform(), 1.0)
+                              let q = rng.uniform()
+                              b = 0.25 + 0.40 * q * q
+                          }
+                      } else {
+                          // диск
+                          let u = rng.uniform()
+                          let r = -18 * logf(1 - u * diskSpan)
+                          let th = rng.uniform() * 2 * Float.pi
+                          p = SIMD3<Float>(r * cosf(th), rng.gauss() * 0.4, r * sinf(th))
+                          c = SIMD3<Float>(0.72, 0.80, 1.0)
+                          b = 0.15 + 0.25 * rng.uniform()
+                      }
+                      pos.append(p)
+                      col.append(SIMD4<Float>(c.x * b, c.y * b, c.z * b, 1))
+                  }
+                  return PointCloud.node(positions: pos, colors: col, pointSize: 0.08, minRadius: 0.8, maxRadius: 2.4)
+              }
+
+              // Туманная дымка диска: рукава, перемычка, ядро (плоская текстура)
+              static func makeHaze() -> SCNNode {
+                  let size = 1024
+                  let extent: Float = 100
+                  let bar = GalaxyConfig.barAngle
+                  let tanP = GalaxyConfig.pitchTan
+                  let rIn = GalaxyConfig.armStart
+                  let ca = cosf(bar)
+                  let sa = sinf(bar)
+                  let twoPi = 2 * Float.pi
+
+                  var pixels = [UInt8](repeating: 255, count: size * size * 4)
+                  pixels.withUnsafeMutableBufferPointer { buf in
+                      for j in 0..<size {
+                          let zz = ((Float(j) + 0.5) / Float(size) - 0.5) * extent
+                          for i in 0..<size {
+                              let xx = ((Float(i) + 0.5) / Float(size) - 0.5) * extent
+                              let r = sqrtf(xx * xx + zz * zz)
+                              let th = atan2f(zz, xx)
+                              let edge = 1 - smooth(40, 50, r)
+
+                              var arms: Float = 0
+                              for k in 0..<4 {
+                                  let w: Float = (k == 0 || k == 2) ? 1.0 : 0.55
+                                  let target = bar + Float(k) * (Float.pi / 2) + logf(max(r, rIn) / rIn) / tanP
+                                  var d = th - target
+                                  d = d - twoPi * floorf((d + Float.pi) / twoPi)
+                                  let dist = d * r
+                                  let sig = 3.4 + 0.09 * r
+                                  arms += w * expf(-dist * dist / (2 * sig * sig))
+                              }
+                              arms *= smooth(6, 12, r) * (0.25 + 0.75 * expf(-r / 22)) * edge
+
+                              let n1 = Float(Noise.value(Double(xx * 0.8), Double(zz * 0.8), 0.5))
+                              let n2 = Float(Noise.value(Double(xx * 2.2), Double(zz * 2.2), 1.5))
+                              let noise = 0.7 + 0.6 * (n1 * 0.65 + n2 * 0.35)
+
+                              let disk = expf(-r / 20) * edge
+                              let bx = xx * ca + zz * sa
+                              let bz = -xx * sa + zz * ca
+                              let barA: Float = bx * bx / 84.5
+                              let barB: Float = bz * bz / 11.52
+                              let barI: Float = expf(-(barA + barB))
+                              let bulge: Float = expf(-r * r / 18.0)
+
+                              let warm = barI + bulge
+                              let cool = arms * 0.5 * noise + disk * 0.34
+                              var cr = warm * 1.0 + cool * 0.55
+                              var cg = warm * 0.82 + cool * 0.70
+                              var cbl = warm * 0.50 + cool * 1.0
+                              cr = (1 - expf(-cr * 1.3)) * 0.9
+                              cg = (1 - expf(-cg * 1.3)) * 0.9
+                              cbl = (1 - expf(-cbl * 1.3)) * 0.9
+
+                              let o = (j * size + i) * 4
+                              buf[o] = UInt8(max(0, min(255, cr * 255)))
+                              buf[o + 1] = UInt8(max(0, min(255, cg * 255)))
+                              buf[o + 2] = UInt8(max(0, min(255, cbl * 255)))
+                              buf[o + 3] = 255
+                          }
+                      }
+                  }
+
+                  let provider = CGDataProvider(data: Data(pixels) as CFData)!
+                  let haze = CGImage(width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 32,
+                                   bytesPerRow: size * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                   provider: provider, decode: nil, shouldInterpolate: true,
+                                   intent: .defaultIntent)!
+
+                  let plane = SCNPlane(width: CGFloat(extent), height: CGFloat(extent))
+                  let m = SCNMaterial()
+                  m.lightingModel = .constant
+                  m.diffuse.contents = UIImage(cgImage: haze)
+                  m.blendMode = .add
+                  m.isDoubleSided = true
+                  m.writesToDepthBuffer = false
+                  m.readsFromDepthBuffer = false
+                  plane.materials = [m]
+                  let node = SCNNode(geometry: plane)
+                  node.eulerAngles.x = -Float.pi / 2
+                  return node
+              }
+          }
+
+          // MARK: ===== SolarSystem =====
+
+          // MARK: - Астрономия
+
+          enum Astro {
+              static let auKm = 149597870.7
+
+              static func julianDate(_ date: Date) -> Double {
+                  return date.timeIntervalSince1970 / 86400.0 + 2440587.5
+              }
+
+              static func date(fromJD jd: Double) -> Date {
+                  return Date(timeIntervalSince1970: (jd - 2440587.5) * 86400.0)
+              }
+
+              // Эклиптические координаты J2000 (x, y, z) -> сцена SceneKit (y вверх)
+              static func sceneCoords(_ e: V3) -> V3 {
+                  return V3(e.x, e.z, -e.y)
+              }
+          }
+
+          // Кеплеровы элементы орбит по таблице JPL (NASA/JPL "Keplerian Elements for Approximate Positions
+          // of the Major Planets", 1800–2050). Порядок: a, a', e, e', I, I', L, L', ϖ, ϖ', Ω, Ω'
+          // (угол в градусах, скорости изменения — на юлианское столетие, a в а.е.)
+          struct OrbitElements {
+              let v: [Double]
+
+              private func project(xp: Double, yp: Double, inc: Double, w: Double, node: Double) -> V3 {
+                  let cw = cos(w), sw = sin(w)
+                  let cn = cos(node), sn = sin(node)
+                  let ci = cos(inc), si = sin(inc)
+                  let m11 = cw * cn - sw * sn * ci
+                  let m12 = -sw * cn - cw * sn * ci
+                  let m21 = cw * sn + sw * cn * ci
+                  let m22 = -sw * sn + cw * cn * ci
+                  let m31 = sw * si
+                  let m32 = cw * si
+                  return V3(m11 * xp + m12 * yp, m21 * xp + m22 * yp, m31 * xp + m32 * yp)
+              }
+
+              // Положение в эклиптической системе J2000, а.е. (T — юлианские столетия от J2000)
+              func position(T: Double) -> V3 {
+                  let a = v[0] + v[1] * T
+                  let e = v[2] + v[3] * T
+                  let inc = (v[4] + v[5] * T) * Double.pi / 180
+                  let L = v[6] + v[7] * T
+                  let peri = v[8] + v[9] * T
+                  let node = (v[10] + v[11] * T) * Double.pi / 180
+                  let w = peri * Double.pi / 180 - node
+
+                  var mDeg = (L - peri).truncatingRemainder(dividingBy: 360)
+                  if mDeg > 180 { mDeg -= 360 }
+                  if mDeg < -180 { mDeg += 360 }
+                  let M = mDeg * Double.pi / 180
+
+                  var E = M + e * sin(M)
+                  for _ in 0..<12 {
+                      E -= (E - e * sin(E) - M) / (1 - e * cos(E))
+                  }
+                  let xp = a * (cos(E) - e)
+                  let yp = a * (1 - e * e).squareRoot() * sin(E)
+                  return project(xp: xp, yp: yp, inc: inc, w: w, node: node)
+              }
+
+              // Точки эллипса орбиты на момент T (для линии орбиты)
+              func orbitPoints(T: Double, count: Int) -> [V3] {
+                  let a = v[0] + v[1] * T
+                  let e = v[2] + v[3] * T
+                  let inc = (v[4] + v[5] * T) * Double.pi / 180
+                  let peri = v[8] + v[9] * T
+                  let node = (v[10] + v[11] * T) * Double.pi / 180
+                  let w = peri * Double.pi / 180 - node
+                  var pts = [V3]()
+                  for i in 0..<count {
+                      let E = Double(i) / Double(count) * 2 * Double.pi
+                      let xp = a * (cos(E) - e)
+                      let yp = a * (1 - e * e).squareRoot() * sin(E)
+                      pts.append(project(xp: xp, yp: yp, inc: inc, w: w, node: node))
+                  }
+                  return pts
+              }
+          }
+
+          enum PlanetStyle {
+              case sun, mercury, venus, earth, mars, jupiter, saturn, uranus, neptune, pluto
+          }
+
+          struct BodyInfo {
+              let name: String
+              let radiusKm: Double
+              let elements: OrbitElements?
+              let color: UIColor
+              let tiltDeg: Double
+              let rotationHours: Double
+              let style: PlanetStyle
+
+              var radiusAU: Double { return radiusKm / Astro.auKm }
+          }
+
+          enum Bodies {
+              static let all: [BodyInfo] = [
+                  BodyInfo(name: "Солнце", radiusKm: 695700, elements: nil,
+                           color: UIColor(red: 1.0, green: 0.85, blue: 0.4, alpha: 1),
+                           tiltDeg: 7.25, rotationHours: 609.12, style: .sun),
+                  BodyInfo(name: "Меркурий", radiusKm: 2439.7,
+                           elements: OrbitElements(v: [0.38709927, 0.00000037, 0.20563593, 0.00001906, 7.00497902, -0.00594749,
+                                                       252.25032350, 149472.67411175, 77.45779628, 0.16047689, 48.33076593, -0.12534081]),
+                           color: UIColor(red: 0.7, green: 0.68, blue: 0.64, alpha: 1),
+                           tiltDeg: 0.03, rotationHours: 1407.6, style: .mercury),
+                  BodyInfo(name: "Венера", radiusKm: 6051.8,
+                           elements: OrbitElements(v: [0.72333566, 0.00000390, 0.00677672, -0.00004107, 3.39467605, -0.00078890,
+                                                       181.97909950, 58517.81538729, 131.60246718, 0.00268329, 76.67984255, -0.27769418]),
+                           color: UIColor(red: 0.95, green: 0.82, blue: 0.55, alpha: 1),
+                           tiltDeg: 177.36, rotationHours: 5832.5, style: .venus),
+                  BodyInfo(name: "Земля", radiusKm: 6371.0,
+                           elements: OrbitElements(v: [1.00000261, 0.00000562, 0.01671123, -0.00004392, -0.00001531, -0.01294668,
+                                                       100.46457166, 35999.37244981, 102.93768193, 0.32327364, 0.0, 0.0]),
+                           color: UIColor(red: 0.35, green: 0.6, blue: 1.0, alpha: 1),
+                           tiltDeg: 23.44, rotationHours: 23.9345, style: .earth),
+                  BodyInfo(name: "Марс", radiusKm: 3389.5,
+                           elements: OrbitElements(v: [1.52371034, 0.00001847, 0.09339410, 0.00007882, 1.84969142, -0.00813131,
+                                                       -4.55343205, 19140.30268499, -23.94362959, 0.44441088, 49.55953891, -0.29257343]),
+                           color: UIColor(red: 1.0, green: 0.45, blue: 0.3, alpha: 1),
+                           tiltDeg: 25.19, rotationHours: 24.6229, style: .mars),
+                  BodyInfo(name: "Юпитер", radiusKm: 69911,
+                           elements: OrbitElements(v: [5.20288700, -0.00011607, 0.04838624, -0.00013253, 1.30439695, -0.00183714,
+                                                       34.39644051, 3034.74612775, 14.72847983, 0.21252668, 100.47390909, 0.20469106]),
+                           color: UIColor(red: 0.9, green: 0.75, blue: 0.55, alpha: 1),
+                           tiltDeg: 3.13, rotationHours: 9.925, style: .jupiter),
+                  BodyInfo(name: "Сатурн", radiusKm: 58232,
+                           elements: OrbitElements(v: [9.53667594, -0.00125060, 0.05386179, -0.00050991, 2.48599187, 0.00193609,
+                                                       49.95424423, 1222.49362201, 92.59887831, -0.41897216, 113.66242448, -0.28867794]),
+                           color: UIColor(red: 0.95, green: 0.85, blue: 0.6, alpha: 1),
+                           tiltDeg: 26.73, rotationHours: 10.656, style: .saturn),
+                  BodyInfo(name: "Уран", radiusKm: 25362,
+                           elements: OrbitElements(v: [19.18916464, -0.00196176, 0.04725744, -0.00004397, 0.77263783, -0.00242939,
+                                                       313.23810451, 428.48202785, 170.95427630, 0.40805281, 74.01692503, 0.04240589]),
+                           color: UIColor(red: 0.6, green: 0.9, blue: 0.95, alpha: 1),
+                           tiltDeg: 97.77, rotationHours: 17.24, style: .uranus),
+                  BodyInfo(name: "Нептун", radiusKm: 24622,
+                           elements: OrbitElements(v: [30.06992276, 0.00026291, 0.00859048, 0.00005105, 1.77004347, 0.00035372,
+                                                       -55.12002969, 218.45945325, 44.96476227, -0.32241464, 131.78422574, -0.00508664]),
+                           color: UIColor(red: 0.3, green: 0.45, blue: 1.0, alpha: 1),
+                           tiltDeg: 28.32, rotationHours: 16.11, style: .neptune),
+                  BodyInfo(name: "Плутон", radiusKm: 1188.3,
+                           elements: OrbitElements(v: [39.48211675, -0.00031596, 0.24882730, 0.00005170, 17.14001206, 0.00004818,
+                                                       238.92903833, 145.20780515, 224.06891629, -0.04062942, 110.30393684, -0.01183482]),
+                           color: UIColor(red: 0.85, green: 0.72, blue: 0.62, alpha: 1),
+                           tiltDeg: 122.53, rotationHours: 153.29, style: .pluto)
+              ]
+          }
+
+          // MARK: - Процедурные текстуры планет
+
+          enum Textures {
+              private static func mix(_ a: V3, _ b: V3, _ t: Double) -> V3 {
+                  let k = min(1, max(0, t))
+                  return a + (b - a) * k
+              }
+
+              static func color(_ s: PlanetStyle, _ x: Double, _ y: Double, _ z: Double, _ lat: Double, _ lon: Double) -> V3 {
+                  switch s {
+                  case .sun:
+                      let n = Noise.fbm(x * 5, y * 5, z * 5, 5)
+                      let g = Noise.fbm(x * 18, y * 18, z * 18, 3)
+                      let t = n * 0.6 + g * 0.6 - 0.1
+                      return mix(V3(0.95, 0.42, 0.08), V3(1.0, 0.93, 0.62), t)
+                  case .mercury:
+                      let n = Noise.fbm(x * 7, y * 7, z * 7, 5)
+                      let cr = Noise.fbm(x * 25 + 3, y * 25, z * 25, 2)
+                      let g = 0.30 + 0.38 * n + 0.12 * cr
+                      return V3(g, g * 0.96, g * 0.9)
+                  case .venus:
+                      let w = Noise.fbm(x * 2 + 5, y * 2, z * 2, 3)
+                      let n = Noise.fbm(x * 3 + w * 2, y * 6 + w * 2, z * 3 + w, 5)
+                      return mix(V3(0.78, 0.62, 0.38), V3(0.95, 0.86, 0.62), n * 1.3)
+                  case .earth:
+                      let e = Noise.fbm(x * 2.2 + 11, y * 2.2, z * 2.2, 6)
+                      let cloud = Noise.fbm(x * 3.2 + 40, y * 5, z * 3.2, 5)
+                      var c = V3(0, 0, 0)
+                      if e < 0.53 {
+                          let depth = (0.53 - e) * 6
+                          c = mix(V3(0.12, 0.38, 0.62), V3(0.02, 0.08, 0.28), depth)
+                      } else {
+                          let h = (e - 0.53) * 4
+                          let dry = Noise.fbm(x * 3 + 90, y * 3, z * 3, 3)
+                          let land = mix(V3(0.16, 0.40, 0.14), V3(0.55, 0.45, 0.27), dry * 1.2 + h * 0.5)
+                          c = mix(land, V3(0.9, 0.9, 0.92), (h - 0.8) * 4)
+                      }
+                      let al = abs(lat)
+                      if al > 1.3 { c = mix(c, V3(0.95, 0.97, 1.0), (al - 1.3) * 6) }
+                      c = mix(c, V3(1, 1, 1), min(0.85, max(0, (cloud - 0.5) * 3)))
+                      return c
+                  case .mars:
+                      let n = Noise.fbm(x * 3, y * 3, z * 3, 5)
+                      let dark = Noise.fbm(x * 1.8 + 7, y * 1.8, z * 1.8, 4)
+                      var c = mix(V3(0.78, 0.42, 0.24), V3(0.60, 0.30, 0.18), n)
+                      c = mix(c, V3(0.30, 0.19, 0.15), (dark - 0.52) * 4)
+                      let al = abs(lat)
+                      if al > 1.38 { c = mix(c, V3(0.95, 0.95, 0.97), (al - 1.38) * 12) }
+                      return c
+                  case .jupiter:
+                      let turb = Noise.fbm(x * 4 + 20, y * 14, z * 4, 4)
+                      let band = sin(lat * 13 + turb * 3.5) * 0.5 + 0.5
+                      var c = mix(V3(0.55, 0.36, 0.24), V3(0.92, 0.84, 0.70), band)
+                      let streak = Noise.fbm(x * 10, y * 40, z * 10, 3)
+                      c = c * (0.88 + 0.24 * streak)
+                      var dl = lon - 0.8
+                      if dl > Double.pi { dl -= 2 * Double.pi }
+                      if dl < -Double.pi { dl += 2 * Double.pi }
+                      let gx = dl / 0.22
+                      let gy = (lat + 0.39) / 0.075
+                      let spot = exp(-(gx * gx + gy * gy))
+                      return mix(c, V3(0.72, 0.28, 0.18), spot * 1.2)
+                  case .saturn:
+                      let turb = Noise.fbm(x * 3, y * 10, z * 3, 3)
+                      let band = sin(lat * 11 + turb * 2) * 0.5 + 0.5
+                      let c = mix(V3(0.70, 0.60, 0.42), V3(0.93, 0.85, 0.62), band)
+                      return c * (0.92 + 0.12 * Noise.fbm(x * 8, y * 30, z * 8, 2))
+                  case .uranus:
+                      let f = 0.95 + 0.06 * sin(lat * 8)
+                      return V3(0.58, 0.84, 0.87) * f
+                  case .neptune:
+                      let n = Noise.fbm(x * 3, y * 8, z * 3, 4)
+                      var c = mix(V3(0.15, 0.28, 0.80), V3(0.28, 0.45, 0.95), n * 1.4)
+                      let streak = max(0, Noise.fbm(x * 3 + 60, y * 18, z * 3, 3) - 0.62) * 3
+                      c = mix(c, V3(0.85, 0.92, 1.0), streak)
+                      return c
+                  case .pluto:
+                      let n = Noise.fbm(x * 4, y * 4, z * 4, 5)
+                      return mix(V3(0.42, 0.30, 0.24), V3(0.85, 0.74, 0.64), n * 1.4)
+                  }
+              }
+
+              private static func cgImage(pixels: [UInt8], width: Int, height: Int, alpha: Bool) -> UIImage {
+                  let provider = CGDataProvider(data: Data(pixels) as CFData)!
+                  let info: CGImageAlphaInfo = alpha ? .premultipliedLast : .noneSkipLast
+                  let cg = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                   bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                   bitmapInfo: CGBitmapInfo(rawValue: info.rawValue),
+                                   provider: provider, decode: nil, shouldInterpolate: true,
+                                   intent: .defaultIntent)!
+                  return UIImage(cgImage: cg)
+              }
+
+              static func make(_ style: PlanetStyle) -> UIImage {
+                  let width = 512
+                  let height = 256
+                  var px = [UInt8](repeating: 255, count: width * height * 4)
+                  for j in 0..<height {
+                      let lat = Double.pi / 2 - (Double(j) + 0.5) / Double(height) * Double.pi
+                      let cl = cos(lat)
+                      let sl = sin(lat)
+                      for i in 0..<width {
+                          let lon = (Double(i) + 0.5) / Double(width) * 2 * Double.pi - Double.pi
+                          let c = color(style, cl * cos(lon), sl, cl * sin(lon), lat, lon)
+                          let o = (j * width + i) * 4
+                          px[o] = UInt8(max(0, min(255, c.x * 255)))
+                          px[o + 1] = UInt8(max(0, min(255, c.y * 255)))
+                          px[o + 2] = UInt8(max(0, min(255, c.z * 255)))
+                          px[o + 3] = 255
+                      }
+                  }
+                  return cgImage(pixels: px, width: width, height: height, alpha: false)
+              }
+
+              // Кольца Сатурна: радиальный профиль (кольцо C, B, деление Кассини, кольцо A, щель Энке)
+              static func ringTexture() -> UIImage {
+                  let width = 256
+                  let height = 4
+                  var px = [UInt8](repeating: 0, count: width * height * 4)
+                  for i in 0..<width {
+                      let t = Double(i) / Double(width - 1)
+                      var a = 0.0
+                      if t < 0.28 { a = 0.20 + 0.25 * t / 0.28 }
+                      else if t < 0.69 { a = 0.80 }
+                      else if t < 0.77 { a = 0.04 }
+                      else if t < 0.93 { a = 0.55 }
+                      else if t < 0.945 { a = 0.05 }
+                      else { a = max(0, 0.5 - (t - 0.945) * 9) }
+                      let v = 0.90 + 0.10 * sin(t * 180)
+                      let r = 0.84 * v
+                      let g = 0.76 * v
+                      let b = 0.60 * v
+                      for j in 0..<height {
+                          let o = (j * width + i) * 4
+                          px[o] = UInt8(max(0, min(255, r * a * 255)))
+                          px[o + 1] = UInt8(max(0, min(255, g * a * 255)))
+                          px[o + 2] = UInt8(max(0, min(255, b * a * 255)))
+                          px[o + 3] = UInt8(max(0, min(255, a * 255)))
+                      }
+                  }
+                  return cgImage(pixels: px, width: width, height: height, alpha: true)
+              }
+          }
+
+          // MARK: - Звёздное небо (реальные яркие звёзды + полоса Млечного Пути)
+
+          enum Starfield {
+              // (прямое восхождение в часах, склонение в градусах, звёздная величина, оттенок: 0 белая, 1 голубая, 2 оранжевая, 3 красная)
+              static let bright: [(Double, Double, Double, Int)] = [
+                  (6.7525, -16.716, -1.46, 1), (6.3992, -52.696, -0.74, 0), (14.660, -60.834, -0.27, 0),
+                  (14.261, 19.182, -0.05, 2), (18.6156, 38.784, 0.03, 1), (5.2782, 45.998, 0.08, 0),
+                  (5.2423, -8.202, 0.13, 1), (7.655, 5.225, 0.34, 0), (1.6286, -57.237, 0.46, 1),
+                  (5.9195, 7.407, 0.5, 3), (14.0637, -60.373, 0.61, 1), (19.8464, 8.868, 0.76, 0),
+                  (12.4433, -63.099, 0.76, 1), (4.5987, 16.509, 0.86, 2), (16.4901, -26.432, 0.96, 3),
+                  (13.4199, -11.161, 0.97, 1), (7.7553, 28.026, 1.14, 2), (22.9608, -29.622, 1.16, 0),
+                  (20.6905, 45.280, 1.25, 0), (12.7953, -59.689, 1.25, 1), (10.1395, 11.967, 1.35, 1),
+                  (6.9771, -28.972, 1.5, 1), (7.5767, 31.888, 1.58, 0), (17.5601, -37.104, 1.62, 1),
+                  (5.4188, 6.350, 1.64, 1), (5.4382, 28.608, 1.65, 1), (5.6036, -1.202, 1.69, 1),
+                  (5.6793, -1.943, 1.77, 1), (5.5334, -0.299, 2.23, 1), (11.0621, 61.751, 1.79, 2),
+                  (12.9005, 55.960, 1.77, 0), (13.7923, 49.313, 1.86, 1), (13.3988, 54.925, 2.04, 0),
+                  (2.5303, 89.264, 1.98, 0)
+              ]
+
+              // экваториальные (J2000) -> сцена: эклиптика, затем (x, z, -y)
+              static func sceneDirection(eq: V3) -> SIMD3<Float> {
+                  let eps = 23.4392911 * Double.pi / 180
+                  let ex = eq.x
+                  let ey = eq.y * cos(eps) + eq.z * sin(eps)
+                  let ez = -eq.y * sin(eps) + eq.z * cos(eps)
+                  return SIMD3<Float>(Float(ex), Float(ez), Float(-ey))
+              }
+
+              static func make() -> SCNNode {
+                  let root = SCNNode()
+
+                  // яркие реальные звёзды
+                  var bp = [SIMD3<Float>]()
+                  var bc = [SIMD4<Float>]()
+                  for s in bright {
+                      let ra = s.0 * 15 * Double.pi / 180
+                      let dec = s.1 * Double.pi / 180
+                      let eq = V3(cos(dec) * cos(ra), cos(dec) * sin(ra), sin(dec))
+                      bp.append(sceneDirection(eq: eq))
+                      let br = Float(max(0.45, min(1.0, 1.05 - 0.17 * s.2)))
+                      var col = SIMD3<Float>(1, 1, 1)
+                      if s.3 == 1 { col = SIMD3<Float>(0.75, 0.85, 1.0) }
+                      if s.3 == 2 { col = SIMD3<Float>(1.0, 0.85, 0.6) }
+                      if s.3 == 3 { col = SIMD3<Float>(1.0, 0.6, 0.45) }
+                      bc.append(SIMD4<Float>(col.x * br, col.y * br, col.z * br, 1))
+                  }
+                  let brightNode = PointCloud.node(positions: bp, colors: bc, pointSize: 0.01, minRadius: 1.6, maxRadius: 2.6)
+                  brightNode.renderingOrder = -10
+                  root.addChildNode(brightNode)
+
+                  // слабые звёзды: часть вдоль галактического экватора (Млечный Путь)
+                  var rng = SplitMix64(seed: 777)
+                  var fp = [SIMD3<Float>]()
+                  var fc = [SIMD4<Float>]()
+                  for i in 0..<7000 {
+                      var eq = V3(0, 0, 0)
+                      var b: Float = 0.12 + 0.30 * rng.uniform() * rng.uniform()
+                      if i % 10 < 6 {
+                          // галактическая система -> экваториальная (матрица J2000)
+                          let l = Double(rng.uniform()) * 2 * Double.pi
+                          let lat = Double(rng.gauss()) * 9 * Double.pi / 180
+                          let xg = cos(lat) * cos(l)
+                          let yg = cos(lat) * sin(l)
+                          let zg = sin(lat)
+                          let xe = -0.0548755604 * xg + 0.4941094279 * yg - 0.8676661490 * zg
+                          let ye = -0.8734370902 * xg - 0.4448296300 * yg - 0.1980763734 * zg
+                          let ze = -0.4838350155 * xg + 0.7469822445 * yg + 0.4559837762 * zg
+                          eq = V3(xe, ye, ze)
+                          b *= 0.8
+                      } else {
+                          let u = Double(rng.uniform()) * 2 - 1
+                          let ph = Double(rng.uniform()) * 2 * Double.pi
+                          let s = (1 - u * u).squareRoot()
+                          eq = V3(s * cos(ph), s * sin(ph), u)
+                      }
+                      fp.append(sceneDirection(eq: eq))
+                      fc.append(SIMD4<Float>(0.85 * b, 0.9 * b, 1.0 * b, 1))
+                  }
+                  let faintNode = PointCloud.node(positions: fp, colors: fc, pointSize: 0.005, minRadius: 0.6, maxRadius: 1.0)
+                  faintNode.renderingOrder = -10
+                  root.addChildNode(faintNode)
+                  return root
+              }
+          }
+
+          // MARK: - Сцена солнечной системы
+
+          final class SolarScene {
+              let scene = SCNScene()
+              let world = SCNNode()
+              let cameraNode = SCNNode()
+              let starfield: SCNNode
+              let sunGlow: SCNNode
+              let orbitGroup = SCNNode()
+              let bodies = Bodies.all
+
+              var pivots = [SCNNode]()
+              var spinNodes = [SCNNode]()
+              var markers = [SCNNode]()
+              var positions = [V3]()
+
+              init() {
+                  starfield = Starfield.make()
+                  sunGlow = Sprites.glowNode(r: 1.0, g: 0.85, b: 0.55)
+
+                  scene.background.contents = UIColor.black
+                  scene.rootNode.addChildNode(world)
+                  world.addChildNode(orbitGroup)
+
+                  let cam = SCNCamera()
+                  cam.fieldOfView = 55
+                  cam.zNear = 0.001
+                  cam.zFar = 1000
+                  cam.wantsHDR = true
+                  cam.bloomIntensity = 0.7
+                  cam.bloomThreshold = 0.9
+                  cam.bloomBlurRadius = 10
+                  cameraNode.camera = cam
+                  cameraNode.addChildNode(starfield)
+                  scene.rootNode.addChildNode(cameraNode)
+
+                  let ambientNode = SCNNode()
+                  let ambient = SCNLight()
+                  ambient.type = .ambient
+                  ambient.intensity = 40
+                  ambient.color = UIColor.white
+                  ambientNode.light = ambient
+                  scene.rootNode.addChildNode(ambientNode)
+
+                  positions = Array(repeating: V3(0, 0, 0), count: bodies.count)
+                  buildBodies()
+                  updatePositions(T: (Astro.julianDate(Date()) - 2451545.0) / 36525.0)
+                  buildOrbits(T: (Astro.julianDate(Date()) - 2451545.0) / 36525.0)
+              }
+
+              func defaultDistance(_ i: Int) -> Double {
+                  if i == 0 { return 90 }
+                  return bodies[i].radiusAU * 5
+              }
+
+              private func buildBodies() {
+                  for (i, b) in bodies.enumerated() {
+                      let pivot = SCNNode()
+                      let tilt = SCNNode()
+                      tilt.eulerAngles.z = Float(b.tiltDeg * Double.pi / 180)
+                      let spin = SCNNode()
+
+                      let sphere = SCNSphere(radius: CGFloat(b.radiusAU))
+                      sphere.segmentCount = 64
+                      let mat = SCNMaterial()
+                      let tex = Textures.make(b.style)
+                      mat.diffuse.contents = tex
+                      if b.style == .sun {
+                          mat.lightingModel = .constant
+                          mat.emission.contents = tex
+                          mat.emission.intensity = 0.8
+                      } else {
+                          mat.lightingModel = .lambert
+                      }
+                      sphere.materials = [mat]
+                      spin.geometry = sphere
+                      tilt.addChildNode(spin)
+
+                      if b.style == .saturn {
+                          tilt.addChildNode(SolarScene.makeRing(inner: Float(b.radiusAU * 1.24), outer: Float(b.radiusAU * 2.27)))
+                      }
+
+                      pivot.addChildNode(tilt)
+
+                      if i == 0 {
+                          let lightNode = SCNNode()
+                          let light = SCNLight()
+                          light.type = .omni
+                          light.intensity = 1200
+                          light.color = UIColor.white
+                          lightNode.light = light
+                          pivot.addChildNode(lightNode)
+                          pivot.addChildNode(sunGlow)
+                      }
+
+                      let marker = Sprites.markerNode(color: b.color)
+                      pivot.addChildNode(marker)
+
+                      world.addChildNode(pivot)
+                      pivots.append(pivot)
+                      spinNodes.append(spin)
+                      markers.append(marker)
+                  }
+              }
+
+              private static func makeRing(inner: Float, outer: Float) -> SCNNode {
+                  let seg = 128
+                  var verts = [SCNVector3]()
+                  var normals = [SCNVector3]()
+                  var uvs = [CGPoint]()
+                  var idx = [Int32]()
+                  for i in 0...seg {
+                      let a = Float(i) / Float(seg) * 2 * Float.pi
+                      let c = cosf(a)
+                      let s = sinf(a)
+                      let v = CGFloat(i) / CGFloat(seg)
+                      verts.append(SCNVector3(c * inner, 0, s * inner))
+                      verts.append(SCNVector3(c * outer, 0, s * outer))
+                      normals.append(SCNVector3(0, 1, 0))
+                      normals.append(SCNVector3(0, 1, 0))
+                      uvs.append(CGPoint(x: 0, y: v))
+                      uvs.append(CGPoint(x: 1, y: v))
+                  }
+                  for i in 0..<seg {
+                      let a = Int32(i * 2)
+                      idx.append(contentsOf: [a, a + 1, a + 2, a + 1, a + 3, a + 2])
+                  }
+                  let geo = SCNGeometry(sources: [SCNGeometrySource(vertices: verts),
+                                                  SCNGeometrySource(normals: normals),
+                                                  SCNGeometrySource(textureCoordinates: uvs)],
+                                        elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
+                  let m = SCNMaterial()
+                  m.lightingModel = .constant
+                  m.diffuse.contents = Textures.ringTexture()
+                  m.isDoubleSided = true
+                  m.writesToDepthBuffer = false
+                  geo.materials = [m]
+                  let node = SCNNode(geometry: geo)
+                  node.renderingOrder = 10
+                  return node
+              }
+
+              private func buildOrbits(T: Double) {
+                  for b in bodies {
+                      guard let el = b.elements else { continue }
+                      let pts = el.orbitPoints(T: T, count: 256)
+                      var verts = [SCNVector3]()
+                      var idx = [Int32]()
+                      for p in pts {
+                          let s = Astro.sceneCoords(p)
+                          verts.append(SCNVector3(Float(s.x), Float(s.y), Float(s.z)))
+                      }
+                      for i in 0..<pts.count {
+                          idx.append(Int32(i))
+                          idx.append(Int32((i + 1) % pts.count))
+                      }
+                      let geo = SCNGeometry(sources: [SCNGeometrySource(vertices: verts)],
+                                            elements: [SCNGeometryElement(indices: idx, primitiveType: .line)])
+                      let m = SCNMaterial()
+                      m.lightingModel = .constant
+                      m.diffuse.contents = b.color.withAlphaComponent(0.45)
+                      m.writesToDepthBuffer = false
+                      geo.materials = [m]
+                      let node = SCNNode(geometry: geo)
+                      node.renderingOrder = 5
+                      orbitGroup.addChildNode(node)
+                  }
+              }
+
+              // Реальные положения тел (гелиоцентрические, а.е., оси сцены)
+              func updatePositions(T: Double) {
+                  for i in 0..<bodies.count {
+                      if let el = bodies[i].elements {
+                          positions[i] = Astro.sceneCoords(el.position(T: T))
+                      } else {
+                          positions[i] = V3(0, 0, 0)
+                      }
+                  }
+              }
+
+              // Расставляем узлы относительно точки фокуса (плавающее начало координат — нет дрожания)
+              func apply(center: V3, camPos: V3, jd: Double) {
+                  for i in 0..<bodies.count {
+                      let rel = positions[i] - center
+                      pivots[i].position = SCNVector3(Float(rel.x), Float(rel.y), Float(rel.z))
+                      let d = max(simd_length(rel - camPos), 1e-12)
+                      let s = Float(d * 0.028)
+                      markers[i].scale = SCNVector3(s, s, s)
+                      markers[i].isHidden = bodies[i].radiusAU / d > 0.011
+
+                      let hours = jd * 24.0
+                      let turns = (hours / bodies[i].rotationHours).truncatingRemainder(dividingBy: 1.0)
+                      spinNodes[i].eulerAngles.y = Float(turns * 2 * Double.pi)
+                  }
+                  let sunRel = positions[0] - center
+                  let sunD = max(simd_length(sunRel - camPos), 1e-12)
+                  let glowSize = Float(max(bodies[0].radiusAU * 16, sunD * 0.07))
+                  sunGlow.scale = SCNVector3(glowSize, glowSize, glowSize)
+                  orbitGroup.position = SCNVector3(Float(-center.x), Float(-center.y), Float(-center.z))
+              }
+          }
+
+          // MARK: ===== Engine =====
+
+          // Орбитальная камера вокруг точки фокуса
+          final class OrbitCam {
+              var yaw: Double
+              var pitch: Double
+              var dist: Double
+              var goal: Double
+              var offset = V3(0, 0, 0)
+
+              init(yaw: Double, pitch: Double, dist: Double) {
+                  self.yaw = yaw
+                  self.pitch = pitch
+                  self.dist = dist
+                  self.goal = dist
+              }
+
+              func position() -> V3 {
+                  let cp = cos(pitch)
+                  return V3(cp * sin(yaw), sin(pitch), cp * cos(yaw)) * dist
+              }
+          }
+
+          final class Engine: NSObject, ObservableObject, SCNSceneRendererDelegate {
+              static let speeds: [(String, Double)] = [
+                  ("1×", 1), ("1 ч/с", 3600), ("1 д/с", 86400), ("1 мес/с", 2629800), ("1 год/с", 31557600)
+              ]
+
+              @Published var isGalaxy = true
+              @Published var galaxyFocus = 0
+              @Published var solarFocus = 0
+              @Published var speedIndex = 2
+              @Published var dateText = ""
+              @Published var infoText = ""
+
+              private let galaxy = GalaxyScene()
+              private let solar = SolarScene()
+              private let gcam = OrbitCam(yaw: 0.0, pitch: 1.05, dist: 200)
+              private let scam = OrbitCam(yaw: 0.5, pitch: 0.7, dist: 90)
+
+              private weak var view: SCNView?
+              private var labels = [UILabel]()
+
+              // состояние, которым живёт поток отрисовки
+              private var activeGalaxy = true
+              private var lastTime: TimeInterval = 0
+              private var publishClock: Double = 0
+              private var jd: Double = Astro.julianDate(Date())
+              private var speed: Double = 86400
+              private var pendingGalaxyFocus: Int? = nil
+              private var pendingSolarFocus: Int? = nil
+              private var galaxyTarget = V3(0, 0, 0)
+              private var gCenter = V3(0, 0, 0)
+              private var sCenter = V3(0, 0, 0)
+              private var solarFocusIndex = 0
+
+              private static let dateFormatter: DateFormatter = {
+                  let f = DateFormatter()
+                  f.timeZone = TimeZone(identifier: "UTC")
+                  f.locale = Locale(identifier: "ru_RU")
+                  f.dateFormat = "dd.MM.yyyy HH:mm 'UTC'"
+                  return f
+              }()
+
+              // MARK: Управление из интерфейса
+
+              func attach(view: SCNView) {
+                  self.view = view
+                  for _ in 0..<10 {
+                      let l = UILabel()
+                      l.textColor = UIColor.white
+                      l.font = UIFont.systemFont(ofSize: 11, weight: .medium)
+                      l.layer.shadowColor = UIColor.black.cgColor
+                      l.layer.shadowRadius = 2
+                      l.layer.shadowOpacity = 1
+                      l.layer.shadowOffset = CGSize.zero
+                      l.isUserInteractionEnabled = false
+                      l.isHidden = true
+                      view.addSubview(l)
+                      labels.append(l)
+                  }
+                  applyMode()
+              }
+
+              private func applyMode() {
+                  guard let v = view else { return }
+                  if isGalaxy {
+                      v.scene = galaxy.scene
+                      v.pointOfView = galaxy.cameraNode
+                  } else {
+                      v.scene = solar.scene
+                      v.pointOfView = solar.cameraNode
+                  }
+              }
+
+              func setMode(galaxy g: Bool) {
+                  isGalaxy = g
+                  activeGalaxy = g
+                  lastTime = 0
+                  applyMode()
+              }
+
+              func setGalaxyFocus(_ i: Int) {
+                  galaxyFocus = i
+                  pendingGalaxyFocus = i
+              }
+
+              func setSolarFocus(_ i: Int) {
+                  solarFocus = i
+                  pendingSolarFocus = i
+              }
+
+              func setSpeed(_ i: Int) {
+                  speedIndex = i
+                  speed = Engine.speeds[i].1
+              }
+
+              func resetTime() {
+                  jd = Astro.julianDate(Date())
+              }
+
+              @objc func handlePan(_ g: UIPanGestureRecognizer) {
+                  let t = g.translation(in: g.view)
+                  g.setTranslation(CGPoint.zero, in: g.view)
+                  let cam = activeGalaxy ? gcam : scam
+                  cam.yaw -= Double(t.x) * 0.006
+                  cam.pitch += Double(t.y) * 0.006
+                  cam.pitch = max(-1.5, min(1.5, cam.pitch))
+              }
+
+              @objc func handlePinch(_ g: UIPinchGestureRecognizer) {
+                  let s = Double(g.scale)
+                  g.scale = 1
+                  if s > 0.01 {
+                      let cam = activeGalaxy ? gcam : scam
+                      cam.goal = cam.goal / s
+                  }
+              }
+
+              // MARK: Цикл отрисовки
+
+              func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
+                  var dt = 0.0
+                  if lastTime != 0 { dt = min(0.1, time - lastTime) }
+                  lastTime = time
+
+                  if activeGalaxy {
+                      updateGalaxy(dt)
+                  } else {
+                      updateSolar(dt)
+                  }
+
+                  publishClock += dt
+                  if publishClock > 0.25 {
+                      publishClock = 0
+                      publishTexts()
+                  }
+              }
+
+              private func smoothDistance(_ cam: OrbitCam, minD: Double, maxD: Double, dt: Double) {
+                  cam.goal = min(maxD, max(minD, cam.goal))
+                  let effective = min(maxD, max(minD, max(cam.goal, simd_length(cam.offset) * 0.6)))
+                  let k = 1 - exp(-dt * 6)
+                  let logD = log(max(cam.dist, 1e-12))
+                  cam.dist = exp(logD + (log(effective) - logD) * k)
+                  cam.dist = min(maxD, max(minD, cam.dist))
+              }
+
+              private func updateGalaxy(_ dt: Double) {
+                  if let f = pendingGalaxyFocus {
+                      pendingGalaxyFocus = nil
+                      var target = V3(0, 0, 0)
+                      if f == 1 { target = V3(Double(GalaxyConfig.sunDistance), 0, 0) }
+                      gcam.offset = gCenter - target
+                      galaxyTarget = target
+                      gcam.goal = (f == 1) ? 6 : 200
+                  }
+                  gcam.offset = gcam.offset * exp(-dt * 3.5)
+                  let center = galaxyTarget + gcam.offset
+                  gCenter = center
+                  smoothDistance(gcam, minD: 0.05, maxD: 600, dt: dt)
+
+                  galaxy.world.position = SCNVector3(Float(-center.x), Float(-center.y), Float(-center.z))
+                  let cp = gcam.position()
+                  galaxy.cameraNode.position = SCNVector3(Float(cp.x), Float(cp.y), Float(cp.z))
+                  galaxy.cameraNode.look(at: SCNVector3Zero)
+                  if let cam = galaxy.cameraNode.camera {
+                      cam.zNear = max(0.001, gcam.dist * 0.01)
+                      cam.zFar = gcam.dist * 20 + 300
+                  }
+                  let sunRel = V3(Double(GalaxyConfig.sunDistance), 0, 0) - center
+                  let d = max(simd_length(sunRel - cp), 1e-9)
+                  let s = Float(d * 0.02)
+                  galaxy.sunMarker.scale = SCNVector3(s, s, s)
+              }
+
+              private func updateSolar(_ dt: Double) {
+                  jd += dt * speed / 86400.0
+                  let T = (jd - 2451545.0) / 36525.0
+                  solar.updatePositions(T: T)
+
+                  if let f = pendingSolarFocus {
+                      pendingSolarFocus = nil
+                      solarFocusIndex = f
+                      scam.offset = sCenter - solar.positions[f]
+                      scam.goal = solar.defaultDistance(f)
+                  }
+                  scam.offset = scam.offset * exp(-dt * 3.5)
+                  let center = solar.positions[solarFocusIndex] + scam.offset
+                  sCenter = center
+
+                  let minD = solar.bodies[solarFocusIndex].radiusAU * 1.3
+                  smoothDistance(scam, minD: minD, maxD: 300, dt: dt)
+
+                  let cp = scam.position()
+                  solar.apply(center: center, camPos: cp, jd: jd)
+                  solar.cameraNode.position = SCNVector3(Float(cp.x), Float(cp.y), Float(cp.z))
+                  solar.cameraNode.look(at: SCNVector3Zero)
+
+                  let far = max(scam.dist * 300, 500)
+                  if let cam = solar.cameraNode.camera {
+                      cam.zNear = scam.dist * 0.02
+                      cam.zFar = far
+                  }
+                  let sf = Float(far * 0.4)
+                  solar.starfield.scale = SCNVector3(sf, sf, sf)
+              }
+
+              private func publishTexts() {
+                  var info = ""
+                  var date = ""
+                  if activeGalaxy {
+                      let ly = Int(gcam.dist * 1000)
+                      if galaxyFocus == 0 {
+                          info = "Центр Галактики · камера в \(ly) св. годах · Солнце на расстоянии ~26 700 св. лет от центра"
+                      } else {
+                          info = "Солнце в рукаве Ориона · камера в \(ly) св. годах"
+                      }
+                  } else {
+                      date = Engine.dateFormatter.string(from: Astro.date(fromJD: jd))
+                      let i = solarFocusIndex
+                      let name = solar.bodies[i].name
+                      let r = simd_length(solar.positions[i])
+                      let camKm = scam.dist * Astro.auKm
+                      let camText = camKm < 1_000_000
+                          ? String(format: "%.0f км", camKm)
+                          : String(format: "%.2f а.е.", scam.dist)
+                      if i == 0 {
+                          info = "Солнце · радиус 695 700 км · камера: \(camText)"
+                      } else {
+                          let rText = String(format: "%.2f", r)
+                          let minText = String(format: "%.1f", r * 8.317)
+                          info = "\(name) · \(rText) а.е. от Солнца · свет идёт \(minText) мин · камера: \(camText)"
+                      }
+                  }
+                  let infoFinal = info
+                  let dateFinal = date
+                  DispatchQueue.main.async {
+                      self.infoText = infoFinal
+                      self.dateText = dateFinal
+                  }
+              }
+
+              // Подписи объектов поверх сцены
+              func renderer(_ renderer: SCNSceneRenderer, willRenderScene scene: SCNScene, atTime time: TimeInterval) {
+                  var items = [(String, SCNNode)]()
+                  if activeGalaxy {
+                      items.append(("Центр Галактики", galaxy.centerAnchor))
+                      items.append(("Солнце", galaxy.sunAnchor))
+                  } else {
+                      for i in 0..<solar.bodies.count {
+                          items.append((solar.bodies[i].name, solar.pivots[i]))
+                      }
+                  }
+                  var results = [(String, CGPoint)?]()
+                  for item in items {
+                      let p = renderer.projectPoint(item.1.worldPosition)
+                      if p.z > 0 && p.z < 1 {
+                          results.append((item.0, CGPoint(x: CGFloat(p.x), y: CGFloat(p.y) + 16)))
+                      } else {
+                          results.append(nil)
+                      }
+                  }
+                  let snapshot = results
+                  DispatchQueue.main.async {
+                      for (i, label) in self.labels.enumerated() {
+                          if i < snapshot.count, let r = snapshot[i] {
+                              if label.text != r.0 {
+                                  label.text = r.0
+                                  label.sizeToFit()
+                              }
+                              label.center = r.1
+                              label.isHidden = false
+                          } else {
+                              label.isHidden = true
+                          }
+                      }
+                  }
+              }
+          }
+
+          struct SceneContainer: UIViewRepresentable {
+              let engine: Engine
+
+              func makeUIView(context: Context) -> SCNView {
+                  let v = SCNView(frame: CGRect.zero)
+                  v.backgroundColor = UIColor.black
+                  v.antialiasingMode = .multisampling4X
+                  v.preferredFramesPerSecond = 60
+                  v.rendersContinuously = true
+                  v.isPlaying = true
+                  v.delegate = engine
+                  engine.attach(view: v)
+
+                  let pan = UIPanGestureRecognizer(target: engine, action: #selector(Engine.handlePan(_:)))
+                  pan.maximumNumberOfTouches = 1
+                  let pinch = UIPinchGestureRecognizer(target: engine, action: #selector(Engine.handlePinch(_:)))
+                  v.addGestureRecognizer(pan)
+                  v.addGestureRecognizer(pinch)
+                  return v
+              }
+
+              func updateUIView(_ uiView: SCNView, context: Context) {}
+          }
+
+          // MARK: ===== SpaceRenderApp =====
+
+          @main
+          struct SpaceRenderApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView()
+                  }
+              }
+          }
+
+          struct ContentView: View {
+              @StateObject private var engine = Engine()
+
+              var body: some View {
+                  ZStack {
+                      SceneContainer(engine: engine)
+                          .ignoresSafeArea()
+
+                      VStack(spacing: 8) {
+                          HStack(spacing: 8) {
+                              chip("Галактика", active: engine.isGalaxy) { engine.setMode(galaxy: true) }
+                              chip("Солнечная система", active: !engine.isGalaxy) { engine.setMode(galaxy: false) }
+                          }
+                          if !engine.isGalaxy {
+                              Text(engine.dateText)
+                                  .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                  .foregroundColor(.white.opacity(0.85))
+                          }
+                          Text(engine.infoText)
+                              .font(.system(size: 12))
+                              .foregroundColor(.white.opacity(0.85))
+                              .multilineTextAlignment(.center)
+                          Spacer()
+                          bottomBar
+                      }
+                      .padding(.horizontal, 10)
+                      .padding(.vertical, 8)
+                  }
+                  .background(Color.black)
+                  .preferredColorScheme(.dark)
+                  .statusBarHidden(true)
+              }
+
+              @ViewBuilder
+              private var bottomBar: some View {
+                  if engine.isGalaxy {
+                      HStack(spacing: 8) {
+                          chip("Центр Галактики", active: engine.galaxyFocus == 0) { engine.setGalaxyFocus(0) }
+                          chip("Солнце", active: engine.galaxyFocus == 1) { engine.setGalaxyFocus(1) }
+                      }
+                  } else {
+                      VStack(spacing: 8) {
+                          ScrollView(.horizontal, showsIndicators: false) {
+                              HStack(spacing: 8) {
+                                  ForEach(0..<Bodies.all.count, id: \.self) { i in
+                                      chip(Bodies.all[i].name, active: engine.solarFocus == i) { engine.setSolarFocus(i) }
+                                  }
+                              }
+                          }
+                          ScrollView(.horizontal, showsIndicators: false) {
+                              HStack(spacing: 8) {
+                                  ForEach(0..<Engine.speeds.count, id: \.self) { i in
+                                      chip(Engine.speeds[i].0, active: engine.speedIndex == i) { engine.setSpeed(i) }
+                                  }
+                                  chip("Сейчас", active: false) { engine.resetTime() }
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private func chip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+                  Button(action: action) {
+                      Text(title)
+                          .font(.system(size: 13, weight: .semibold))
+                          .foregroundColor(.white)
+                          .padding(.horizontal, 12)
+                          .padding(.vertical, 7)
+                          .background(Capsule().fill(active ? Color.blue.opacity(0.75) : Color.black.opacity(0.55)))
+                          .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 1))
+                  }
+              }
+          }
+          SWIFTSRC
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          xcodebuild \
+            -project SpaceRender.xcodeproj \
+            -scheme SpaceRender \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/SpaceRender.app Payload/
+          zip -r SpaceRender.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpaceRender-ipa
+          path: SpaceRender.ipa
